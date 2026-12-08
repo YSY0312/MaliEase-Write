@@ -6,6 +6,7 @@
   <meta name="description" content="MaliEase Write 马良轻松写——面向学生、教师与家长的校本作文轻应用原型。">
   <title>MaliEase Write · 马良轻松写</title>
   <script src="assets/ai-service.js"></script>
+  <script src="assets/writing-store.js"></script>
   <style>
     /* ========== 01. 全局设计变量 ========== */
     :root {
@@ -1370,7 +1371,8 @@
         { label: '写作历程', href: '#/student/journey', icon: 'compass', active: 'journey' }
       ]},
       { key: 'forum', label: '作文社区', icon: 'message', href: '#/student/forum', activeKey: 'forum', children: [] },
-      { key: 'profile', label: '我的画像', icon: 'user', href: '#/student/profile', activeKey: 'profile', children: [] }
+      { key: 'profile', label: '我的画像', icon: 'user', href: '#/student/profile', activeKey: 'profile', children: [] },
+      { key: 'reflective-report', label: 'reflective report', icon: 'file', href: 'reflective-report.html', activeKey: 'reflective-report', children: [] }
     ];
     const navGroupOpen = {};   // 哪些分组处于展开状态（用户点击切换）
     let navDrawerOpen = false; // 窄屏抽屉是否打开
@@ -2104,6 +2106,9 @@
     /* 兼容旧数据：确保 challenge 结构存在；旧 revise 阶段的内容迁移为一条挑战记录，避免丢失 */
     function normalizeJourney(journey) {
       if (!journey) return journey;
+      /* 写作过程留痕：补齐版本/反馈子结构（向后兼容，不改动任何原字段） */
+      if (!Array.isArray(journey.versions)) journey.versions = [];
+      if (!Array.isArray(journey.feedbacks)) journey.feedbacks = [];
       if (!journey.stages) journey.stages = {};
       JOURNEY_STAGES.forEach(stage => {
         if (stage.kind !== 'challenge' && !journey.stages[stage.key]) {
@@ -2194,6 +2199,18 @@
       if (!journey) return null;
       const status = (kind === 'final' && (text || '').trim()) ? 'done' : 'draft';
       updateJourney(id, { status });
+      /* 写作过程留痕：主动保存生成正式版本（内容无变化时 store 内部去重，不重复生成；空内容不生成） */
+      try {
+        const ws = window.writingStore;
+        if (ws && String(text || '').trim()) {
+          if (kind === 'draft') {
+            const type = ws.hasDraftVersion(journey) ? 'revision' : 'first_draft';
+            ws.addVersion(id, { versionType: type, content: text, source: 'manual' });
+          } else if (kind === 'final') {
+            ws.addVersion(id, { versionType: 'final', content: text, source: 'finalize' });
+          }
+        }
+      } catch (e) { /* 版本留痕失败不影响主保存流程 */ }
       return getJourney(id);
     }
     /* 从历程还原题目对象，供（重新）生成个性化提纲时调用同一套 generateOutline */
@@ -2302,6 +2319,22 @@
       journey.updatedAt = new Date().toISOString();
       all[journeyId] = journey;
       setJourneys(all);
+      /* 写作过程留痕：明确保存 灵感/头脑风暴/组织结构 阶段 → planning 快照。
+         提纲分步自动保存走 saveOutlineResponse，不经过此处，故不会因每次输入产生版本。 */
+      try {
+        const ws = window.writingStore;
+        if (ws && (stageKey === 'idea' || stageKey === 'brainstorm' || stageKey === 'organize')) {
+          const fresh = ws.getJourneyRecord(journeyId);
+          if (fresh) {
+            ws.addVersion(journeyId, {
+              versionType: 'planning',
+              content: ws.stageContentText(fresh, stageKey),
+              stageKey: stageKey,
+              source: 'stage-save'
+            });
+          }
+        }
+      } catch (e) { /* 留痕失败不影响阶段保存 */ }
       return journey;
     }
     function deleteJourney(journeyId) {
@@ -3150,16 +3183,23 @@
 
     function renderSubmit(unitId) {
       const unit = currentUnits().find(item => item.id === unitId) || currentUnits()[0];
+      const aj = findJourneyByContext('assignment:' + unit.id); // 只读取，不在浏览时创建空历程
+      const submitted = !!(aj && aj.status === 'submitted');
+      const draftText = aj ? (((submitted ? (aj.stages.final || {}) : (aj.stages.draft || {})).text) || '') : '';
+      const titleVal = aj && aj.title ? aj.title : unit.title;
+      const dis = submitted ? ' disabled' : '';
+      const tag = submitted ? '<span class="tag tag-green">已提交</span>' : '<span class="tag tag-yellow">待提交</span>';
       return `<div class="page"><div class="container">
         ${breadcrumb([{ label: '学生主页', href: '/student' }, { label: '课内单元作文', href: '/student/units' }, { label: unit.title, href: `/student/units/${unit.id}` }, { label: '单元作业提交' }])}
-        ${pageHeader('', '提交单元作业', `第${Number(unit.no)}单元 · 《${unit.title}》`, '<span class="tag tag-yellow">待提交</span>')}
+        ${pageHeader('', '提交单元作业', `第${Number(unit.no)}单元 · 《${unit.title}》`, tag)}
         <div class="content-split">
           <section class="card form-card">
-            <div class="form-group"><label class="form-label" for="assignment-title">作品标题</label><input class="input" id="assignment-title" placeholder="请输入你的作品标题"></div>
-            <div class="form-group"><label class="form-label" for="assignment-content">作品正文</label><textarea class="textarea" id="assignment-content" style="min-height:210px" placeholder="在这里粘贴作品正文，或使用下方文件上传入口……"></textarea></div>
+            <input type="hidden" id="assignment-journey-id" value="${aj ? aj.id : ''}">
+            <div class="form-group"><label class="form-label" for="assignment-title">作品标题</label><input class="input" id="assignment-title" placeholder="请输入你的作品标题" value="${escapeHtml(titleVal)}"${dis}></div>
+            <div class="form-group"><label class="form-label" for="assignment-content">作品正文</label><textarea class="textarea" id="assignment-content" style="min-height:210px" placeholder="在这里粘贴作品正文，或使用下方文件上传入口……"${dis}>${escapeHtml(draftText)}</textarea></div>
             <label class="upload-zone" for="assignment-file"><span class="menu-icon">${icon('upload', 'icon-lg')}</span><strong id="assignment-file-name">上传单元作业文件</strong><span>文件类型与大小要求占位 · 原型不会实际上传</span></label>
             <input class="sr-only" id="assignment-file" type="file">
-            <div class="form-actions"><button class="btn btn-secondary" type="button" data-action="save-draft">${icon('save', 'icon-sm')}暂存草稿</button><button class="btn btn-primary" type="button" data-action="submit-assignment">${icon('send', 'icon-sm')}确认提交</button></div>
+            <div class="form-actions"><button class="btn btn-secondary" type="button" data-action="assignment-save-draft" data-unit="${unit.id}"${dis}>${icon('save', 'icon-sm')}暂存草稿</button><button class="btn btn-primary" type="button" data-action="submit-assignment" data-unit="${unit.id}"${dis}>${icon('send', 'icon-sm')}${submitted ? '已提交' : '确认提交'}</button></div>
           </section>
           <aside class="card side-card"><h3>提交前检查</h3><div class="check-list"><div class="check-item"><span class="check-circle">${icon('check', 'icon-sm')}</span>作品标题已填写</div><div class="check-item"><span class="check-circle">${icon('check', 'icon-sm')}</span>作品正文已补充</div><div class="check-item"><span class="check-circle">${icon('check', 'icon-sm')}</span>检查内容与格式</div></div><p class="small" style="margin:20px 0 0">提交记录与教师反馈将在后续版本接入。</p></aside>
         </div>
@@ -3292,8 +3332,10 @@
     /* 课内/课外练习草稿自动保存：切换模式或刷新后恢复已写内容，不丢失作文 */
     function loadPracticeDrafts() { try { return JSON.parse(localStorage.getItem(PRACTICE_DRAFT_LS) || '{}'); } catch (e) { return {}; } }
     function savePracticeDraftsObj(all) { try { localStorage.setItem(PRACTICE_DRAFT_LS, JSON.stringify(all)); } catch (e) { /* 存储不可用时忽略 */ } }
-    function getPracticeDraft(key) { const all = loadPracticeDrafts(); return (all[key] && all[key].fields) || {}; }
-    function persistPracticeDraft(key, fields) { const all = loadPracticeDrafts(); all[key] = { fields, updatedAt: Date.now() }; savePracticeDraftsObj(all); }
+    /* 练习草稿按当前学生隔离：不同学生互不看见；旧的未署名 key 保留不删，仅不再读取 */
+    function practiceLsKey(key) { return getCurrentStudentId() + '::' + (key || ''); }
+    function getPracticeDraft(key) { const all = loadPracticeDrafts(); const k = practiceLsKey(key); return (all[k] && all[k].fields) || {}; }
+    function persistPracticeDraft(key, fields) { const all = loadPracticeDrafts(); all[practiceLsKey(key)] = { fields, updatedAt: Date.now() }; savePracticeDraftsObj(all); }
     function savePracticeDraftFromCtx(ctxEl) {
       if (!ctxEl) return;
       const key = ctxEl.dataset.practiceContext;
@@ -3301,6 +3343,65 @@
       const fields = {};
       ctxEl.querySelectorAll('[data-writing][data-field]').forEach(field => { fields[field.dataset.field] = field.value; });
       persistPracticeDraft(key, fields);
+    }
+    /* 由练习上下文推导标题/体裁（用于创建历程） */
+    function practiceMeta(context) {
+      if (!context) return { title: '练习草稿', type: '记事' };
+      if (context.indexOf('unit:') === 0) {
+        const u = currentUnits().find(x => x.id === context.slice(5));
+        return { title: u ? '《' + u.title + '》支架练习' : '单元支架练习', type: (u && u.type) || '记事' };
+      }
+      if (context.indexOf('free:') === 0) {
+        const t = context.slice(5);
+        return { title: (t || '课外') + '自主练习', type: t || '记事' };
+      }
+      if (context.indexOf('imitate:') === 0) {
+        const e = essays.find(x => x.id === context.slice(8));
+        return { title: e ? '仿写《' + e.title + '》' : '范文仿写', type: (e && e.category) || '记事' };
+      }
+      return { title: '练习草稿', type: '记事' };
+    }
+    /* 按 practiceContext + 当前学生查找历程（不按标题匹配），找不到返回 null */
+    function findJourneyByContext(context) {
+      if (!context) return null;
+      const sid = getCurrentStudentId();
+      return Object.values(getJourneys()).find(j => j && j.practiceContext === context && j.studentId === sid) || null;
+    }
+    /* 为练习找到或创建归属于当前学生的历程 */
+    function ensurePracticeJourney(context) {
+      const existing = findJourneyByContext(context);
+      if (existing) return existing;
+      const meta = practiceMeta(context);
+      const journey = createJourney(meta.title, meta.type);
+      const patch = { practiceContext: context, writingScene: 'practice' };
+      const m = (context || '').match(/^unit:(.+)$/); if (m) patch.unitId = m[1];
+      const im = (context || '').match(/^imitate:(.+)$/); if (im) patch.sourceEssayId = im[1];
+      updateJourney(journey.id, patch);
+      return getJourney(journey.id);
+    }
+    function ensureAssignmentJourney(unitId) {
+      const context = 'assignment:' + unitId;
+      const existing = findJourneyByContext(context);
+      if (existing) return existing;
+      const unit = currentUnits().find(x => x.id === unitId);
+      const journey = createJourney(unit ? unit.title : '单元作业', unit ? unit.type : '记事');
+      updateJourney(journey.id, { practiceContext: context, writingScene: 'assignment', unitId: unitId });
+      return getJourney(journey.id);
+    }
+    /* 把练习页各片段按 DOM 顺序合并为初稿（空片段跳过） */
+    function mergePracticeFieldsFromCtx(ctxEl) {
+      if (!ctxEl) return '';
+      const parts = [];
+      ctxEl.querySelectorAll('[data-writing][data-field]').forEach(f => { const v = (f.value || '').trim(); if (v) parts.push(v); });
+      return parts.join('\n\n');
+    }
+    /* 显式保存时：把练习片段写入历程初稿并生成版本（不放在逐键输入路径里，避免每键产生版本） */
+    function syncPracticeToJourney(ctxEl) {
+      const context = ctxEl && ctxEl.dataset ? ctxEl.dataset.practiceContext : null;
+      if (!context) return null;
+      const journey = ensurePracticeJourney(context);
+      if (!journey) return null;
+      return saveCompositionContent(journey.id, 'draft', mergePracticeFieldsFromCtx(ctxEl));
     }
 
     function renderUnitPractice(unit, mode) {
@@ -3706,6 +3807,34 @@
       Array.prototype.forEach.call(steps, function (t) { if (t.value && t.value.trim()) parts.push(t.value.trim()); });
       return parts.join('\n');
     }
+    /* 渲染已保存的最新 AI 反馈 + 学生回应选择（compose 页初始渲染与生成后刷新共用） */
+    function aiFeedbackBlockHtml(journeyId) {
+      const ws = window.writingStore;
+      if (!ws) return '';
+      const aiFbs = ws.listFeedbacks(journeyId).filter(f => f.feedbackType === 'AI');
+      if (!aiFbs.length) return '';
+      const fb = aiFbs[aiFbs.length - 1];
+      const resp = fb.studentResponse;
+      const opt = (val, label) => `<button type="button" class="btn btn-soft btn-small" data-action="feedback-response" data-journey="${journeyId}" data-feedback="${fb.feedbackId}" data-response="${val}"${resp === val ? ' disabled' : ''}>${label}${resp === val ? ' ✓' : ''}</button>`;
+      return `<div style="background:var(--primary-soft);border-radius:10px;padding:12px 14px;margin-top:8px">
+        <div class="small" style="color:var(--primary-dark);margin-bottom:6px">${icon('sparkles', 'icon-sm')} AI 反馈已保存 · 关联版本 #${escapeHtml((fb.basedOnVersionId || '').slice(0, 8))}</div>
+        <div style="white-space:normal;line-height:1.7">${escapeHtml(String(fb.feedbackContent || '')).replace(/\n/g, '<br>')}</div>
+        <div class="small muted" style="margin-top:8px">建议仅供参考，需要你自己修改作文。你打算怎么处理这条反馈？</div>
+        <div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap">${opt('adopted', '采纳')}${opt('partially_adopted', '部分采纳')}${opt('not_adopted', '不采纳')}</div>
+      </div>`;
+    }
+    /* 保存教师评语为 teacher 反馈，关联到当前最新版本 */
+    function saveTeacherFeedback(journeyId, comment) {
+      const ws = window.writingStore;
+      if (!ws || !journeyId) return null;
+      const text = String(comment || '').trim();
+      if (!text) return null;
+      const latest = ws.latestVersion(journeyId);
+      return ws.addFeedback(journeyId, {
+        feedbackType: 'teacher', feedbackContent: text,
+        basedOnVersionId: latest ? latest.versionId : null, reviewerId: 'teacher'
+      });
+    }
     async function studentAiFeedback(journeyId) {
       var result = document.getElementById('student-ai-feedback-result');
       if (!result) return;
@@ -3724,11 +3853,26 @@
         var genre = journey.genre || journey.type || '';
         var sys = '你是一位耐心、鼓励型的小学作文辅导老师。请阅读学生的作文，给出温暖、具体、可操作的反馈。不要打分数，不要提及 API、密钥或任何配置。';
         var user = '请评价下面这篇学生作文。\n题目：' + (title || '（未填写）') + '\n年级：' + (grade || '（未填写）') + '\n文体：' + (genre || '（未填写）') + '\n\n作文内容：\n' + text + '\n\n请用中文输出，包含三部分：\n1. 总体评语（鼓励为主，1-2 句）；\n2. 写得好的地方（2-3 条具体亮点）；\n3. 可以改进的地方（2-3 条具体、可操作的建议）。';
+        /* 留痕：先把当前正文保存为版本，反馈关联到该版本（AI 只读建议，绝不改写学生正文） */
+        try { saveCompositionContent(journeyId, 'draft', text); } catch (e) { /* 不阻塞反馈生成 */ }
         var content = await window.aiService.chat([
           { role: 'system', content: sys },
           { role: 'user', content: user }
         ], { temperature: 0.6 });
-        result.innerHTML = '<div style="white-space:normal;line-height:1.7">' + escapeHtml(String(content)).replace(/\n/g, '<br>') + '</div>';
+        var savedFb = null;
+        try {
+          var ws2 = window.writingStore;
+          if (ws2) {
+            var latestV = ws2.latestVersion(journeyId);
+            savedFb = ws2.addFeedback(journeyId, {
+              feedbackType: 'AI', feedbackContent: String(content),
+              basedOnVersionId: latestV ? latestV.versionId : null, reviewerId: 'ai'
+            });
+          }
+        } catch (e) { /* 反馈展示不受存储影响 */ }
+        result.innerHTML = aiFeedbackBlockHtml(journeyId)
+          || ('<div style="white-space:normal;line-height:1.7">' + escapeHtml(String(content)).replace(/\n/g, '<br>') + '</div>');
+        if (savedFb) showToast('AI 反馈已保存到你的写作过程');
       } catch (e) {
         var msg = (window.aiService && window.aiService.friendlyMessage)
           ? window.aiService.friendlyMessage(e && e.code)
@@ -3738,6 +3882,7 @@
         if (btn) { btn.disabled = false; btn.innerHTML = icon('sparkles', 'icon-sm') + ' 重新获取 AI 反馈'; }
       }
     }
+
     function renderCompose(journeyId) {
       const journey = getJourney(journeyId);
       if (!journey) {
@@ -3783,7 +3928,7 @@
         <section class="card compose-editor" id="student-ai-feedback-card">
           <div class="section-heading-row section-heading"><div><h3>AI 写作反馈</h3><p class="small muted" style="margin:2px 0 0">基于你当前写的内容，给你亮点和改进建议（不打分，也不需要你填写任何密钥）。</p></div></div>
           <div class="compose-editor-actions"><button class="btn btn-primary" type="button" data-action="student-ai-feedback" data-id="${journey.id}">${icon('sparkles', 'icon-sm')} 获取 AI 反馈</button></div>
-          <div id="student-ai-feedback-result" class="student-ai-feedback" style="margin-top:12px"></div>
+          <div id="student-ai-feedback-result" class="student-ai-feedback" style="margin-top:12px">${aiFeedbackBlockHtml(journey.id)}</div>
         </section>
         <section class="card compose-editor">
           <div class="section-heading-row section-heading"><div><h3>最终作文</h3><p class="small muted" style="margin:2px 0 0">修改满意后，把最终版本誊写在这里并保存，就完成啦。</p></div><span class="small muted">已写 <strong id="compose-final-count">${finalCount}</strong> 字</span></div>
@@ -3935,11 +4080,12 @@
     function renderImitate(essayId) {
       const essay = essays.find(item => item.id === essayId) || essays[0];
       const tip = imitateTips[essay.category] || '先读一读范文的结构和好词好句，再用自己的内容完成仿写。';
+      const imDraft = getPracticeDraft('imitate:' + essayId);
       return `<div class="page"><div class="container">
         ${breadcrumb([{ label: '学生主页', href: '/student' }, { label: '作文社区论坛', href: '/student/forum' }, { label: '仿写练习' }])}
         ${pageHeader('', '范文仿写练习', `向《${essay.title}》学习写法，写出属于你自己的作品。`, `<a class="btn btn-secondary" href="#/student/forum">${icon('chevron-right', 'icon-sm')}返回社区</a>`)}
         <div class="practice-layout">
-          <section class="card practice-main">
+          <section class="card practice-main" data-practice-context="imitate:${essayId}">
             <div class="source-essay-card">
               <div class="source-essay-head"><span class="tag tag-${essay.color}">仿写来源 · ${essay.grade} · ${essay.category}作文</span><span class="small muted">${essay.author} · ${essay.className}</span></div>
               <h2>《${essay.title}》</h2>
@@ -3947,9 +4093,9 @@
             </div>
             <div class="prompt-box"><strong>仿写小提示</strong><p>${tip}</p><p class="small muted" style="margin:6px 0 0">${icon('bookmark', 'icon-sm')} 范文好词：${escapeHtml(essay.hint)}</p></div>
             <div class="scaffold-list">
-              <div class="scaffold-item"><span class="scaffold-number">1</span><div><label for="imitate-1">模仿开头 · 学一学范文的切入方式</label><textarea class="textarea" id="imitate-1" data-writing placeholder="仿照范文的开头，写下你自己的第一句……"></textarea></div></div>
-              <div class="scaffold-item"><span class="scaffold-number">2</span><div><label for="imitate-2">模仿写法 · 借用结构，换上你的内容</label><textarea class="textarea" id="imitate-2" data-writing placeholder="按照范文的段落顺序，写清你要表达的主要内容……"></textarea></div></div>
-              <div class="scaffold-item"><span class="scaffold-number">3</span><div><label for="imitate-3">我的原创片段 · 写出自己的亮点</label><textarea class="textarea" id="imitate-3" data-writing placeholder="在这里写下最能代表你自己想法的一段……"></textarea></div></div>
+              <div class="scaffold-item"><span class="scaffold-number">1</span><div><label for="imitate-1">模仿开头 · 学一学范文的切入方式</label><textarea class="textarea" id="imitate-1" data-writing data-field="im1" placeholder="仿照范文的开头，写下你自己的第一句……">${escapeHtml(imDraft.im1 || '')}</textarea></div></div>
+              <div class="scaffold-item"><span class="scaffold-number">2</span><div><label for="imitate-2">模仿写法 · 借用结构，换上你的内容</label><textarea class="textarea" id="imitate-2" data-writing data-field="im2" placeholder="按照范文的段落顺序，写清你要表达的主要内容……">${escapeHtml(imDraft.im2 || '')}</textarea></div></div>
+              <div class="scaffold-item"><span class="scaffold-number">3</span><div><label for="imitate-3">我的原创片段 · 写出自己的亮点</label><textarea class="textarea" id="imitate-3" data-writing data-field="im3" placeholder="在这里写下最能代表你自己想法的一段……">${escapeHtml(imDraft.im3 || '')}</textarea></div></div>
             </div>
             <div class="writing-footer"><span class="word-count">已写 <strong id="word-count">0</strong> 字 · 仿写草稿仅作原型展示</span><div class="writing-footer-actions"><button class="btn btn-secondary btn-small" type="button" data-action="save-draft">${icon('save', 'icon-sm')}暂存</button><button class="btn btn-primary btn-small" type="button" data-action="finish-practice">完成仿写${icon('arrow-right', 'icon-sm')}</button></div></div>
           </section>
@@ -3979,7 +4125,7 @@
         const time = j.updatedAt ? j.updatedAt.slice(0, 16).replace('T', ' ') : '';
         const title = (j.title || '无标题').slice(0, 22);
         const sid = j.studentId || '';
-        return `<tr><td><div class="student-cell"><span class="avatar">${name.slice(-1)}</span>${escapeHtml(name)}</div></td><td>《${escapeHtml(title)}》</td><td>${escapeHtml(j.type || '—')}</td><td>${escapeHtml(time)}</td><td><span class="grading-status tag tag-gray" data-student="${escapeHtml(sid)}">—</span></td><td><button class="btn btn-primary btn-small" type="button" data-action="ai-grade" data-journey="${escapeHtml(j.id)}">${icon('sparkles', 'icon-sm')}AI 批改</button> <a class="btn btn-secondary btn-small" href="#/teacher/analytics">看板</a></td></tr>`;
+        return `<tr><td><div class="student-cell"><span class="avatar">${name.slice(-1)}</span>${escapeHtml(name)}</div></td><td>《${escapeHtml(title)}》</td><td>${escapeHtml(j.type || '—')}</td><td>${escapeHtml(time)}</td><td><span class="grading-status tag tag-gray" data-student="${escapeHtml(sid)}">—</span></td><td><button class="btn btn-primary btn-small" type="button" data-action="ai-grade" data-journey="${escapeHtml(j.id)}">${icon('sparkles', 'icon-sm')}AI 批改</button> <button class="btn btn-secondary btn-small" type="button" data-action="grade" data-journey="${escapeHtml(j.id)}" data-student="${escapeHtml(name)}" data-title="${escapeHtml(title)}">${icon('message', 'icon-sm')}写评语</button> <a class="btn btn-secondary btn-small" href="#/teacher/analytics">看板</a> <button class="btn btn-ghost btn-small" type="button" data-action="writing-process" data-journey="${escapeHtml(j.id)}">${icon('clock', 'icon-sm')}过程</button></td></tr>`;
       }).join('');
     }
 
@@ -4061,7 +4207,7 @@
       if (waScriptLoading) return waScriptLoading;
       waScriptLoading = new Promise((resolve, reject) => {
         const s = document.createElement('script');
-        s.src = 'analytics/writing-analytics.js';
+        s.src = 'analytics/writing-analytics.js?v=20261208a';
         s.onload = () => { waScriptLoading = null; resolve(window.WritingAnalytics); };
         s.onerror = () => { waScriptLoading = null; reject(new Error('写作分析插件脚本加载失败')); };
         document.head.appendChild(s);
@@ -4790,10 +4936,102 @@
       renderVocabReview();
     }
 
-    function openGrade(student, title) {
+    function openGrade(student, title, journeyId) {
+      const j = getJourney(journeyId);
+      const text = j ? (((j.stages || {}).final || {}).text || ((j.stages || {}).draft || {}).text || '') : '';
+      const body = text
+        ? `<div class="card" style="padding:14px;margin-bottom:16px;max-height:260px;overflow:auto"><div style="white-space:pre-wrap;word-break:break-word">${escapeHtml(text)}</div></div>`
+        : `<div class="article-placeholder" style="margin-bottom:20px">${icon('file', 'icon-xl')}<p>学生作业正文区域占位</p></div>`;
       openDialog(`${dialogHeader('批阅学生作业', `${student} · 《${title}》`)}
-        <div class="dialog-body"><div class="article-placeholder" style="margin-bottom:20px">${icon('file', 'icon-xl')}<p>学生作业正文区域占位</p></div><div class="rubric-list"><div class="rubric-row"><span>内容完整度</span><span class="tag">评分占位</span></div><div class="rubric-row"><span>结构清晰度</span><span class="tag">评分占位</span></div><div class="rubric-row"><span>语言表达</span><span class="tag">评分占位</span></div></div><label class="form-label" for="teacher-comment">教师评语</label><textarea class="textarea" id="teacher-comment" placeholder="在这里填写鼓励与修改建议……"></textarea></div>
+        <div class="dialog-body"><input type="hidden" id="grade-journey-id" value="${escapeHtml(journeyId || '')}">${body}<div class="rubric-list"><div class="rubric-row"><span>内容完整度</span><span class="tag">评分占位</span></div><div class="rubric-row"><span>结构清晰度</span><span class="tag">评分占位</span></div><div class="rubric-row"><span>语言表达</span><span class="tag">评分占位</span></div></div><label class="form-label" for="teacher-comment">教师评语</label><textarea class="textarea" id="teacher-comment" placeholder="在这里填写鼓励与修改建议……"></textarea></div>
         <div class="dialog-footer"><button class="btn btn-secondary" type="button" data-action="close-content">取消</button><button class="btn btn-primary" type="button" data-action="submit-grade">提交反馈</button></div>`);
+    }
+    /* ===== 教师端「写作过程」时间轴（Task 5） ===== */
+    function stageKeyLabel(k) { return ({ idea: '灵感', brainstorm: '头脑风暴', organize: '组织结构' })[k] || k || ''; }
+    function versionTypeLabel(v) {
+      switch (v.versionType) {
+        case 'planning': return '构思提纲' + (v.stageKey ? ' · ' + stageKeyLabel(v.stageKey) : '');
+        case 'first_draft': return '初稿';
+        case 'revision': return '修订 v' + v.versionNumber;
+        case 'final': return '最终稿';
+        default: return v.versionType || '版本';
+      }
+    }
+    function feedbackTypeLabel(f) { return f.feedbackType === 'AI' ? 'AI 反馈' : '教师评语'; }
+    function studentResponseLabel(r) { return ({ adopted: '已采纳', partially_adopted: '部分采纳', not_adopted: '不采纳' })[r] || '未回应'; }
+    function fmtTimeShort(iso) { return (iso || '').slice(0, 16).replace('T', ' '); }
+    function writingProcessEntries(journeyId) {
+      const ws = window.writingStore;
+      if (!ws) return [];
+      const vs = (ws.listVersions(journeyId) || []).map(v => ({ kind: 'version', id: v.versionId, time: v.createdAt || '', obj: v }));
+      const fs = (ws.listFeedbacks(journeyId) || []).map(f => ({ kind: 'feedback', id: f.feedbackId, time: f.createdAt || '', obj: f }));
+      return vs.concat(fs).sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+    }
+    function writingProcessTimelineHtml(journeyId) {
+      const entries = writingProcessEntries(journeyId);
+      if (!entries.length) {
+        return `<div class="card" style="padding:24px;text-align:center;color:var(--muted,#999)">暂无写作过程记录。学生保存构思、初稿或获取反馈后，这里会按时间呈现。</div>`;
+      }
+      const items = entries.map(e => {
+        const isV = e.kind === 'version';
+        const label = isV ? versionTypeLabel(e.obj) : feedbackTypeLabel(e.obj);
+        const sub = isV
+          ? 'v' + (e.obj.versionNumber || '?') + ' · ' + fmtTimeShort(e.obj.createdAt)
+          : fmtTimeShort(e.obj.createdAt) + (e.obj.studentResponse ? ' · 学生：' + studentResponseLabel(e.obj.studentResponse) : '');
+        const raw = isV ? (e.obj.content || '') : (e.obj.feedbackContent || '');
+        const preview = raw.slice(0, 60) + (raw.length > 60 ? '…' : '');
+        const act = isV ? 'process-snapshot' : 'process-feedback';
+        return `<div style="display:flex;gap:12px;padding:10px 0;border-bottom:1px solid var(--border,#eee)">
+          <div style="width:12px;flex:none;padding-top:7px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${isV ? 'var(--blue,#4a7dff)' : 'var(--purple,#9b59ff)'}"></span></div>
+          <div style="flex:1">
+            <button type="button" class="text-button" style="padding:0;font-weight:600;background:none;border:none;cursor:pointer" data-action="${act}" data-journey="${escapeHtml(journeyId)}" data-id="${escapeHtml(e.id)}">${escapeHtml(label)}</button>
+            <div class="small muted">${escapeHtml(sub)}</div>
+            <div class="small" style="margin-top:3px;color:var(--muted,#999)">${escapeHtml(preview)}</div>
+          </div>
+        </div>`;
+      }).join('');
+      const vCount = entries.filter(e => e.kind === 'version').length;
+      const fCount = entries.filter(e => e.kind === 'feedback').length;
+      return `<div style="border-left:2px solid var(--border,#eee);padding-left:8px">${items}</div>
+        <p class="small muted" style="margin:12px 0 0">共 ${entries.length} 条记录（版本 ${vCount} · 反馈 ${fCount}）。点击条目查看只读快照，教师不可编辑学生正文。</p>`;
+    }
+    function writingSnapshotHtml(journeyId, versionId) {
+      const ws = window.writingStore;
+      const v = ws ? ws.getVersion(journeyId, versionId) : null;
+      if (!v) return `<div class="card" style="padding:20px;color:var(--muted,#999)">找不到这个版本。</div>`;
+      let outline = '';
+      if (v.outlineSnapshot && Array.isArray(v.outlineSnapshot.sections)) {
+        const lis = v.outlineSnapshot.sections.map(s => `<li>${escapeHtml(s.label || '')}${s.detail ? '：' + escapeHtml(s.detail) : ''}</li>`).join('');
+        if (lis) outline = `<div class="card" style="padding:14px;margin-top:10px"><div class="small muted" style="margin-bottom:6px">提纲快照</div><ul style="margin:0;padding-left:18px">${lis}</ul></div>`;
+      }
+      return `<div>
+        <div class="small muted" style="margin-bottom:8px">${escapeHtml(versionTypeLabel(v))} · v${v.versionNumber || '?'} · ${escapeHtml(fmtTimeShort(v.createdAt))}</div>
+        <div class="card" style="padding:14px"><div style="white-space:pre-wrap;word-break:break-word">${escapeHtml(v.content || '（空）')}</div></div>
+        ${outline}
+        <p class="small muted" style="margin:10px 0 0">只读视图，教师不可编辑学生原文。</p>
+      </div>`;
+    }
+    function writingFeedbackDetailHtml(journeyId, feedbackId) {
+      const ws = window.writingStore;
+      const f = ws ? (ws.listFeedbacks(journeyId) || []).find(x => x.feedbackId === feedbackId) : null;
+      if (!f) return `<div class="card" style="padding:20px;color:var(--muted,#999)">找不到这条反馈。</div>`;
+      return `<div>
+        <div class="small muted" style="margin-bottom:8px">${escapeHtml(feedbackTypeLabel(f))} · ${escapeHtml(fmtTimeShort(f.createdAt))}${f.studentResponse ? ' · 学生回应：' + escapeHtml(studentResponseLabel(f.studentResponse)) : ''}</div>
+        <div class="card" style="padding:14px;white-space:pre-wrap;word-break:break-word">${escapeHtml(f.feedbackContent || '（空）')}</div>
+        <p class="small muted" style="margin:10px 0 0">只读视图。</p>
+      </div>`;
+    }
+    function openWritingProcess(journeyId, view, id) {
+      const j = getJourney(journeyId);
+      const stu = DEMO_STUDENTS.find(d => d.id === (j && j.studentId));
+      const title = j ? `《${j.title || '无标题'}》` : '作文';
+      const sub = (stu ? stu.name : '未知') + ' · 写作过程时间轴';
+      let body = '';
+      if (view === 'snapshot') body = writingSnapshotHtml(journeyId, id);
+      else if (view === 'feedback') body = writingFeedbackDetailHtml(journeyId, id);
+      else body = writingProcessTimelineHtml(journeyId);
+      const back = view ? `<button class="btn btn-secondary" type="button" data-action="writing-process" data-journey="${escapeHtml(journeyId)}">${icon('chevron-left', 'icon-sm')}返回时间轴</button>` : '';
+      openDialog(`${dialogHeader(title, sub)}<div class="dialog-body">${body}</div><div class="dialog-footer">${back}<button class="btn btn-primary" type="button" data-action="close-content">关闭</button></div>`);
     }
 
     function openWork(title, parent = false) {
@@ -4897,9 +5135,52 @@
           </div>
           <div class="dialog-footer"><button class="btn btn-secondary" type="button" data-action="close-content">关闭</button></div>`);
       }
-      if (action === 'save-draft') { savePracticeDraftFromCtx(document.querySelector('[data-practice-context]')); showToast('草稿已自动保存到本地'); }
-      if (action === 'submit-assignment') { target.innerHTML = `${icon('check', 'icon-sm')}已提交（示例）`; target.disabled = true; showToast('作业提交流程已演示'); }
+      if (action === 'save-draft') {
+        const ctxEl = document.querySelector('[data-practice-context]');
+        savePracticeDraftFromCtx(ctxEl);
+        syncPracticeToJourney(ctxEl); // 仅显式保存时写历程版本，不在逐键输入时生成
+        showToast('草稿已保存');
+      }
+      if (action === 'assignment-save-draft') {
+        const unitId = target.dataset.unit;
+        let jid = (document.getElementById('assignment-journey-id') || {}).value;
+        if (!jid) { if (!unitId) { showToast('找不到这个单元'); return; } jid = ensureAssignmentJourney(unitId).id; }
+        const j = getJourney(jid);
+        if (!j) { showToast('找不到这份作业'); return; }
+        const titleEl = document.getElementById('assignment-title');
+        const contentEl = document.getElementById('assignment-content');
+        const title = titleEl ? titleEl.value.trim() : '';
+        const text = contentEl ? contentEl.value : '';
+        if (title) updateJourney(jid, { title });
+        saveCompositionContent(jid, 'draft', text);
+        showToast('草稿已保存');
+        renderRoute({ preserveScroll: true });
+      }
+      if (action === 'submit-assignment') {
+        const unitId = target.dataset.unit;
+        let jid = (document.getElementById('assignment-journey-id') || {}).value;
+        if (!jid) { if (!unitId) { showToast('找不到这个单元'); return; } jid = ensureAssignmentJourney(unitId).id; }
+        const j = getJourney(jid);
+        if (!j) { showToast('找不到这份作业'); return; }
+        if (j.status === 'submitted') { showToast('这份作业已经提交过了'); return; }
+        const titleEl = document.getElementById('assignment-title');
+        const contentEl = document.getElementById('assignment-content');
+        const text = contentEl ? contentEl.value : '';
+        if (!String(text || '').trim()) { showToast('先写下作品正文再提交吧'); if (contentEl) contentEl.focus(); return; }
+        const title = titleEl ? titleEl.value.trim() : '';
+        if (title) updateJourney(jid, { title });
+        saveCompositionContent(jid, 'final', text); // 生成 final 版本
+        updateJourney(jid, { status: 'submitted' });
+        showToast('作业已提交');
+        renderRoute({ preserveScroll: true });
+      }
+      if (action === 'writing-process') { openWritingProcess(target.dataset.journey); }
+      if (action === 'process-snapshot') { openWritingProcess(target.dataset.journey, 'snapshot', target.dataset.id); }
+      if (action === 'process-feedback') { openWritingProcess(target.dataset.journey, 'feedback', target.dataset.id); }
       if (action === 'finish-practice') {
+        const ctxEl = document.querySelector('[data-practice-context]');
+        savePracticeDraftFromCtx(ctxEl);
+        syncPracticeToJourney(ctxEl); // 完成前把练习片段落库为历程版本
         const unitId = target.dataset.unit;
         if (unitId) {
           const mode = target.dataset.mode;
@@ -4929,7 +5210,9 @@
       }
       if (action === 'set-mode') updateMode(target.dataset.mode);
       if (action === 'set-unit-mode') {
-        savePracticeDraftFromCtx(document.querySelector('[data-practice-context]'));
+        const ctxEl = document.querySelector('[data-practice-context]');
+        savePracticeDraftFromCtx(ctxEl);
+        syncPracticeToJourney(ctxEl); // 切换模式前先把当前练习落库
         uiState.unitMode = target.dataset.mode;
         renderRoute({ preserveScroll: true });
       }
@@ -5126,9 +5409,28 @@
       if (action === 'edit-unit') openDialog(`${dialogHeader('管理单元', target.dataset.title)}<div class="dialog-body"><div class="check-list"><div class="check-item"><span class="check-circle">${icon('video', 'icon-sm')}</span>教师讲解视频设置</div><div class="check-item"><span class="check-circle">${icon('pen', 'icon-sm')}</span>支架练习内容设置</div><div class="check-item"><span class="check-circle">${icon('file', 'icon-sm')}</span>单元作业要求设置</div></div></div><div class="dialog-footer"><button class="btn btn-primary" type="button" data-action="close-content">完成</button></div>`);
       if (action === 'rule-placeholder' || action === 'filter-placeholder') showToast('设置项已预留，后续可接入实际数据');
       if (action === 'publish-video') showToast('视频上传发布流程已演示（不会实际上传）');
-      if (action === 'grade') openGrade(target.dataset.student, target.dataset.title);
+      if (action === 'grade') openGrade(target.dataset.student, target.dataset.title, target.dataset.journey);
       if (action === 'ai-grade') handleAiGradeClick(target);
-      if (action === 'submit-grade') { document.getElementById('content-dialog').close(); showToast('教师反馈已提交（原型示例）'); }
+      if (action === 'submit-grade') {
+        const jidEl = document.getElementById('grade-journey-id');
+        const commentEl = document.getElementById('teacher-comment');
+        const jid = jidEl ? jidEl.value : '';
+        const comment = commentEl ? commentEl.value : '';
+        if (!comment.trim()) { showToast('先写一点评语再提交吧'); if (commentEl) commentEl.focus(); return; }
+        const ok = saveTeacherFeedback(jid, comment);
+        document.getElementById('content-dialog').close();
+        showToast(ok ? '教师反馈已保存，学生端可见' : '教师反馈已提交');
+      }
+      if (action === 'feedback-response') {
+        const ws = window.writingStore;
+        if (ws) {
+          ws.updateFeedbackResponse(target.dataset.journey, target.dataset.feedback, { studentResponse: target.dataset.response });
+          const box = document.getElementById('student-ai-feedback-result');
+          if (box) box.innerHTML = aiFeedbackBlockHtml(target.dataset.journey);
+          const map = { adopted: '已标记：采纳', partially_adopted: '已标记：部分采纳', not_adopted: '已标记：不采纳' };
+          showToast(map[target.dataset.response] || '已记录');
+        }
+      }
       if (action === 'approve-review') { target.innerHTML = `${icon('check', 'icon-sm')}已推荐`; target.disabled = true; showToast('已加入佳作推荐（原型示例）'); }
       if (action === 'set-grade') {
         setStudentGrade(target.dataset.grade);
